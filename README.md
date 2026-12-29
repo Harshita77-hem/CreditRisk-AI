@@ -4,9 +4,9 @@
 
 **Know the risk before the loan is made.**
 
-A machine-learning credit risk app that estimates loan default probability, then shows how that estimate moves under what-if changes and financial stress.
+A credit risk app that uses a calibrated XGBoost model to estimate loan default probability, then shows how that estimate moves under what-if changes and financial stress.
 
-`Python` · `FastAPI` · `scikit-learn` · `pandas` · `Vanilla JS` · `Render`
+`Python` · `FastAPI` · `scikit-learn` · `XGBoost` · `pandas` · `Vanilla JS`
 
 </div>
 
@@ -22,12 +22,14 @@ A machine-learning credit risk app that estimates loan default probability, then
 4. [Dashboard sections explained](#dashboard-sections-explained)
 5. [Scenario definitions](#scenario-definitions)
 6. [Input fields](#input-fields)
-7. [API](#api)
-8. [Project structure](#project-structure)
-9. [Run locally](#run-locally)
-10. [Deploy on Render](#deploy-on-render)
-11. [Configuration notes](#configuration-notes)
-12. [Limitations and disclaimer](#limitations-and-disclaimer)
+7. [Model and results](#model-and-results)
+8. [API](#api)
+9. [Project structure](#project-structure)
+10. [Run locally](#run-locally)
+11. [Deploy on Render](#deploy-on-render)
+12. [Configuration notes](#configuration-notes)
+13. [Known limitations](#known-limitations)
+14. [Disclaimer](#disclaimer)
 
 ---
 
@@ -36,7 +38,7 @@ A machine-learning credit risk app that estimates loan default probability, then
 A lender deciding on a loan needs to know how likely the borrower is to default. A single probability is useful, but it leaves three questions open:
 
 1. **Is this applicant a default risk, and how confident is the model?** (current risk)
-2. **Which details of the profile push the risk up or down?** (what-if analysis)
+2. **How does the estimate change if a detail of the profile changes?** (what-if analysis)
 3. **Would the applicant still be safe if their finances got worse?** (stress testing)
 
 CreditAI answers all three from one form, using one trained model.
@@ -49,7 +51,7 @@ CreditAI answers all three from one form, using one trained model.
 - Summarises everything in one decision dashboard.
 - Calculates loan-to-income automatically and warns when the profile looks unusual.
 
-The frontend only collects inputs and displays results. **All risk calculations happen in the backend**; nothing is computed or invented in JavaScript.
+The frontend only collects inputs and displays results. **All risk calculations happen in the backend.** JavaScript only calculates loan-to-income for display, and the backend recalculates it.
 
 ## How it works
 
@@ -60,7 +62,7 @@ Browser (HTML/CSS/JS)  ──POST /risk-analysis──▶  FastAPI  ──▶  c
                      stress tests, decision summary
 ```
 
-1. The user fills in 11 applicant, loan and credit-history fields.
+1. The user fills in 10 applicant, loan and credit-history fields. Loan-to-income, the 11th model feature, is calculated.
 2. The backend recalculates `loan_percent_income = loan_amnt / person_income` so it can never be inconsistent.
 3. The model returns the default probability for the applicant.
 4. For every scenario the backend changes the relevant fields, **recalculates the loan-to-income ratio again**, and re-scores with the same model.
@@ -123,70 +125,115 @@ These are model-based what-ifs. They do **not** claim that a change causes defau
 
 If the loan-to-income ratio exceeds 1×, the UI warns that the profile may be outside typical training patterns and results may be less reliable.
 
+## Model and results
+
+**Data:** `credit_risk_dataset.csv` has 32,581 rows and 12 columns (11 features and the target `loan_status`, where 1 means default). After removing duplicates and unrealistic values, 23,742 rows remain. About 22% of the original rows are defaults.
+
+**Training** (`loan_cleaned.ipynb`): stratified 80/20 split; median imputation and one-hot encoding inside a scikit-learn pipeline; four algorithms compared and tuned; class imbalance handled with class weights; the final XGBoost model calibrated with sigmoid calibration (5 folds).
+
+**Tuned models on the test set (threshold 0.5, before calibration)**
+
+| Model | Precision | Recall | F1 |
+|---|---|---|---|
+| Logistic Regression | 0.59 | 0.81 | 0.68 |
+| AdaBoost | 0.83 | 0.69 | 0.75 |
+| **XGBoost** | 0.86 | 0.81 | 0.83 |
+| Random Forest | 0.95 | 0.75 | 0.84 |
+
+XGBoost was chosen over Random Forest for its higher recall (fewer missed defaulters), with a very close F1.
+
+**Final calibrated model (threshold 0.566, 4,749 test rows)**
+
+| ROC-AUC | Precision | Recall | F1 | Accuracy | Brier score |
+|---|---|---|---|---|---|
+| 0.954 | 0.95 | 0.77 | 0.85 | 0.94 | 0.051 |
+
+| | Predicted Non-Default | Predicted Default |
+|---|---|---|
+| **Actual Non-Default** | 3,629 | 46 |
+| **Actual Default** | 246 | 828 |
+
+The threshold was selected on this same test set, so threshold-based scores are likely somewhat optimistic.
+
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/risk-analysis` | Full analysis (used by the dashboard) |
-| `POST` | `/predict` | Basic prediction only |
+| `POST` | `/risk-analysis` | Full analysis (used by the dashboard), values in percent |
+| `POST` | `/predict` | Basic prediction only, probability from 0 to 1 |
 | `GET` | `/` | Health message |
-| `GET` | `/app/` | Serves the frontend |
+
+Interactive API docs are available at `/docs`. Both `POST` endpoints expect all 11 fields. The server overwrites `loan_percent_income` with its own calculation.
 
 `/risk-analysis` returns `prediction`, `counterfactual`, `stress_testing` and `decision_summary`. Scenario entries contain `scenario`, `risk` (%, 2 decimals) and `risk_change` (percentage points, 4 decimals).
 
 ## Project structure
 
 ```
-creditai/
-├── frontend/
-│   ├── index.html
-│   ├── style.css
-│   └── script.js
-├── backend/
-│   └── main.py
-├── credit_risk_model.pkl     # trained model (repo root)
-├── best_threshold.pkl        # saved decision threshold (repo root)
+CreditRisk-AI/
+├── main.py                   # FastAPI backend
+├── index.html                # page and form
+├── script.js                 # API call and result rendering
+├── style.css                 # styling
+├── loan_cleaned.ipynb        # cleaning, training, evaluation, SHAP
+├── credit_risk_dataset.csv   # training data
+├── credit_risk_model.pkl     # calibrated model pipeline
+├── best_threshold.pkl        # saved decision threshold
 ├── requirements.txt
-├── runtime.txt
+├── .python-version
 └── README.md
 ```
 
 ## Run locally
 
 ```bash
-python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
+git clone https://github.com/Harshita77-hem/CreditRisk-AI.git
+cd CreditRisk-AI
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-uvicorn backend.main:app --reload --port 8000     # run from the repo root
+uvicorn main:app --reload --port 8000
 ```
 
-Open http://127.0.0.1:8000/app/
+Run it from the repo root, because the model files are loaded by relative path.
 
-The frontend also works from VS Code Live Server; it then calls `http://127.0.0.1:8000` automatically.
+In a second terminal, from the same folder, serve the frontend:
+
+```bash
+python -m http.server 5500
+```
+
+Open http://127.0.0.1:5500. On localhost the page calls `http://127.0.0.1:8000` automatically.
+
+The notebook also needs `shap`, `matplotlib`, `seaborn` and `scipy`. Change its dataset path to `credit_risk_dataset.csv` before running it.
 
 ## Deploy on Render
 
-1. Push the repo to GitHub with both `.pkl` files in the root.
-2. Render: **New → Web Service** and select the repo.
-3. Build command: `pip install -r requirements.txt`
-4. Start command: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
-5. Open `https://YOUR-SERVICE.onrender.com/app/`
+**Backend (Web Service)**
 
-No environment variables are required. The model is only loaded on Render, never trained.
+- Build command: `pip install -r requirements.txt`
+- Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
 
-To host the frontend separately, deploy `frontend/` as a Static Site and add this before `script.js` in `index.html`:
+**Frontend (Static Site)**
 
-```html
-<script>window.CREDITAI_API_BASE = "https://YOUR-BACKEND.onrender.com";</script>
-```
+Deploy the same repo with `.` as the publish directory. Set `PROD_API_URL` in `script.js` to your backend URL. A static site published from the root also serves the other files in the repo.
 
 ## Configuration notes
 
-- **CORS:** `allow_origins=["*"]` is fine for a demo. For production, use your frontend URL, e.g. `["https://your-frontend.onrender.com"]`, and set `allow_credentials=False`.
-- **Python version:** `runtime.txt` pins 3.11.9. Match the Python and scikit-learn versions the model was trained with, and pin them in `requirements.txt`.
+- **Python version:** `.python-version` specifies 3.13.
+- **Dependencies:** `scikit-learn` is pinned to 1.6.1. `xgboost` is not pinned, and a newer version may warn when loading the saved model.
+- **CORS:** all origins are allowed. For production, list only your frontend URL.
 - **Free-tier cold starts:** Render free services sleep when idle, so the first request can take a while.
 
-## Limitations and disclaimer
+## Known limitations
 
-This system provides machine-learning-based risk estimates for demonstration and decision-support purposes. Counterfactual and stress-test results represent hypothetical model scenarios and should not be interpreted as causal predictions or actual lending decisions.
+- **Unstable predictions:** small changes in income or loan amount can cause large or reversed jumps in risk. Do not rely on a single what-if or stress value.
+- **Weak server-side validation:** apart from types and `person_income > 0`, the API does not check value ranges or categories.
+- **Threshold chosen on test data** instead of a separate validation set.
+- **Strict cleaning rule:** `person_emp_length <= person_age - 18`, together with the other filters, removes a large share of rows.
+- **No fairness check** across groups such as age or home ownership.
+- **No authentication, rate limiting, automated tests or monitoring.**
 
-These scenarios are hypothetical model-based simulations and should not be interpreted as causal effects, financial advice, or guaranteed outcomes.
+## Disclaimer
+
+CreditAI provides model estimates for demonstration and decision-support purposes only. What-if and stress-test results are hypothetical simulations. They are not causal predictions, financial advice, guaranteed outcomes or lending decisions.
