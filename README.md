@@ -1,5 +1,3 @@
-<div align="center">
-
 # CreditAI
 
 **Know the risk before the loan is made.**
@@ -7,8 +5,6 @@
 A credit risk app that uses a calibrated XGBoost model to estimate loan default probability, then shows how that estimate moves under what-if changes and financial stress.
 
 `Python` · `FastAPI` · `scikit-learn` · `XGBoost` · `pandas` · `Vanilla JS`
-
-</div>
 
 > **Demo project.** CreditAI is not a bank, lender or credit bureau. Results are model estimates for demonstration and decision-support only.
 
@@ -37,7 +33,7 @@ A credit risk app that uses a calibrated XGBoost model to estimate loan default 
 
 A lender deciding on a loan needs to know how likely the borrower is to default. A single probability is useful, but it leaves three questions open:
 
-1. **Is this applicant a default risk, and how confident is the model?** (current risk)
+1. **Is this applicant a default risk?** (current risk)
 2. **How does the estimate change if a detail of the profile changes?** (what-if analysis)
 3. **Would the applicant still be safe if their finances got worse?** (stress testing)
 
@@ -55,10 +51,10 @@ The frontend only collects inputs and displays results. **All risk calculations 
 
 ## How it works
 
-```
+```text
 Browser (HTML/CSS/JS)  ──POST /risk-analysis──▶  FastAPI  ──▶  credit_risk_model.pkl
-        ▲                                           │          best_threshold.pkl
-        └──────────  JSON: prediction, what-if,  ◀──┘
+        ▲                                                  │  best_threshold.pkl
+        └────────── JSON: prediction, what-if,  ◀──────────┘
                      stress tests, decision summary
 ```
 
@@ -129,9 +125,9 @@ If the loan-to-income ratio exceeds 1×, the UI warns that the profile may be ou
 
 **Data:** `credit_risk_dataset.csv` has 32,581 rows and 12 columns (11 features and the target `loan_status`, where 1 means default). After removing duplicates and unrealistic values, 23,742 rows remain. About 22% of the original rows are defaults.
 
-**Training** (`loan_cleaned.ipynb`): stratified 80/20 split; median imputation and one-hot encoding inside a scikit-learn pipeline; four algorithms compared and tuned; class imbalance handled with class weights; the final XGBoost model calibrated with sigmoid calibration (5 folds).
+**Training** (exploration in `loan_cleaned.ipynb`, final model built by `train.py`): stratified 80/20 split; median imputation and one-hot encoding inside a scikit-learn pipeline; four algorithms compared and tuned; class imbalance handled with class weights; the final XGBoost model calibrated with sigmoid calibration (5 folds). `train.py` adds monotonic constraints (higher income or employment length cannot raise risk; higher loan amount, interest rate or loan-to-income cannot lower it) and selects the decision threshold using out-of-fold training predictions.
 
-**Tuned models on the test set (threshold 0.5, before calibration)**
+**Tuned models on the test set (threshold 0.5, before calibration and monotonic constraints, from the notebook)**
 
 | Model | Precision | Recall | F1 |
 |---|---|---|---|
@@ -142,18 +138,18 @@ If the loan-to-income ratio exceeds 1×, the UI warns that the profile may be ou
 
 XGBoost was chosen over Random Forest for its higher recall (fewer missed defaulters), with a very close F1.
 
-**Final calibrated model (threshold 0.566, 4,749 test rows)**
+**Final calibrated model (threshold 0.7216, 4,749 test rows)**
 
 | ROC-AUC | Precision | Recall | F1 | Accuracy | Brier score |
 |---|---|---|---|---|---|
-| 0.954 | 0.95 | 0.77 | 0.85 | 0.94 | 0.051 |
+| 0.933 | 0.966 | 0.743 | 0.840 | 0.936 | 0.061 |
 
 | | Predicted Non-Default | Predicted Default |
 |---|---|---|
-| **Actual Non-Default** | 3,629 | 46 |
-| **Actual Default** | 246 | 828 |
+| **Actual Non-Default** | 3,647 | 28 |
+| **Actual Default** | 276 | 798 |
 
-The threshold was selected on this same test set, so threshold-based scores are likely somewhat optimistic.
+Monotonic constraints encourage the model to behave consistently with the specified feature directions. These metrics are from the held-out test set; the threshold was selected using out-of-fold training predictions.
 
 ## API
 
@@ -169,13 +165,14 @@ Interactive API docs are available at `/docs`. Both `POST` endpoints expect all 
 
 ## Project structure
 
-```
+```text
 CreditRisk-AI/
 ├── main.py                   # FastAPI backend
 ├── index.html                # page and form
 ├── script.js                 # API call and result rendering
 ├── style.css                 # styling
-├── loan_cleaned.ipynb        # cleaning, training, evaluation, SHAP
+├── train.py                  # model training script
+├── loan_cleaned.ipynb         # cleaning, training, evaluation, SHAP
 ├── credit_risk_dataset.csv   # training data
 ├── credit_risk_model.pkl     # calibrated model pipeline
 ├── best_threshold.pkl        # saved decision threshold
@@ -189,23 +186,34 @@ CreditRisk-AI/
 ```bash
 git clone https://github.com/Harshita77-hem/CreditRisk-AI.git
 cd CreditRisk-AI
+
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+
+# Windows
+venv\Scripts\activate
+
+# macOS/Linux
+source venv/bin/activate
+
 pip install -r requirements.txt
 uvicorn main:app --reload --port 8000
 ```
 
-Run it from the repo root, because the model files are loaded by relative path.
+Run it from the repo root because the model files are loaded from the project directory.
 
-In a second terminal, from the same folder, serve the frontend:
+Open the frontend at:
 
-```bash
-python -m http.server 5500
+```text
+http://127.0.0.1:8000/app/
 ```
 
-Open http://127.0.0.1:5500. On localhost the page calls `http://127.0.0.1:8000` automatically.
+API documentation:
 
-The notebook also needs `shap`, `matplotlib`, `seaborn` and `scipy`. Change its dataset path to `credit_risk_dataset.csv` before running it.
+```text
+http://127.0.0.1:8000/docs
+```
+
+The saved model and threshold are loaded by the backend. The training script is separate from normal application startup.
 
 ## Deploy on Render
 
@@ -214,22 +222,20 @@ The notebook also needs `shap`, `matplotlib`, `seaborn` and `scipy`. Change its 
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
 
-**Frontend (Static Site)**
+**Frontend**
 
-Deploy the same repo with `.` as the publish directory. Set `PROD_API_URL` in `script.js` to your backend URL. A static site published from the root also serves the other files in the repo.
+The FastAPI application serves the frontend from the project root at `/app/`. Deploy the backend service and use its URL to access the application.
 
 ## Configuration notes
 
 - **Python version:** `.python-version` specifies 3.13.
-- **Dependencies:** `scikit-learn` is pinned to 1.6.1. `xgboost` is not pinned, and a newer version may warn when loading the saved model.
-- **CORS:** all origins are allowed. For production, list only your frontend URL.
+- **Dependencies:** `scikit-learn` is pinned to 1.6.1. `xgboost` is pinned to 3.5.0, the version used to train the saved model.
+- **CORS:** all origins are allowed. For production, list only your frontend URL if the frontend is hosted separately.
 - **Free-tier cold starts:** Render free services sleep when idle, so the first request can take a while.
 
 ## Known limitations
 
-- **Unstable predictions:** small changes in income or loan amount can cause large or reversed jumps in risk. Do not rely on a single what-if or stress value.
-- **Weak server-side validation:** apart from types and `person_income > 0`, the API does not check value ranges or categories.
-- **Threshold chosen on test data** instead of a separate validation set.
+- **Sharp steps:** risk now moves in the expected direction with income, loan amount and interest rate, but a small change can still cause a large jump.
 - **Strict cleaning rule:** `person_emp_length <= person_age - 18`, together with the other filters, removes a large share of rows.
 - **No fairness check** across groups such as age or home ownership.
 - **No authentication, rate limiting, automated tests or monitoring.**

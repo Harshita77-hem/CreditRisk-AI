@@ -1,5 +1,6 @@
 from pathlib import Path
 from contextlib import asynccontextmanager
+from typing import Literal
 
 import joblib
 import pandas as pd
@@ -13,12 +14,13 @@ from pydantic import BaseModel, Field
 # =========================================================
 
 ml_model = {}
+BASE_DIR = Path(__file__).resolve().parent
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    ml_model["model"] = joblib.load("credit_risk_model.pkl")
-    ml_model["threshold"] = joblib.load("best_threshold.pkl")
+    ml_model["model"] = joblib.load(BASE_DIR / "credit_risk_model.pkl")
+    ml_model["threshold"] = joblib.load(BASE_DIR / "best_threshold.pkl")
     yield
     ml_model.clear()
 
@@ -28,7 +30,7 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -40,17 +42,18 @@ app.add_middleware(
 # =========================================================
 
 class LoanApplication(BaseModel):
-    person_age: int
-    person_income: float = Field(gt=0)
-    person_home_ownership: str
-    person_emp_length: float
-    loan_intent: str
-    loan_grade: str
-    loan_amnt: float
-    loan_int_rate: float
+    person_age: int = Field(ge=18, le=100)
+    person_income: float = Field(gt=0, allow_inf_nan=False)
+    person_home_ownership: Literal["RENT", "OWN", "MORTGAGE", "OTHER"]
+    person_emp_length: float = Field(ge=0, le=60)
+    loan_intent: Literal["PERSONAL", "EDUCATION", "MEDICAL", "VENTURE",
+                         "HOMEIMPROVEMENT", "DEBTCONSOLIDATION"]
+    loan_grade: Literal["A", "B", "C", "D", "E", "F", "G"]
+    loan_amnt: float = Field(gt=0, allow_inf_nan=False)
+    loan_int_rate: float = Field(ge=0, le=100)
     loan_percent_income: float
-    cb_person_default_on_file: str
-    cb_person_cred_hist_length: int
+    cb_person_default_on_file: Literal["Y", "N"]
+    cb_person_cred_hist_length: int = Field(ge=0, le=80)
 
 
 # =========================================================
@@ -75,12 +78,19 @@ def sync_ratio(df):
 
 
 def build_applicant(data: LoanApplication):
-    return sync_ratio(pd.DataFrame([data.dict()]))
+    return sync_ratio(pd.DataFrame([data.model_dump()]))
 
 
-def probability_of(df):
-    """Recalculate the ratio, then score. Used for every scenario."""
-    return ml_model["model"].predict_proba(sync_ratio(df))[0, 1]
+def score_scenarios(applicant, changes_list):
+    """Score all scenarios in one model call, recalculating the ratio for each."""
+    rows = []
+    for changes in changes_list:
+        row = applicant.copy()
+        for feature, value in changes.items():
+            row[feature] = value
+        rows.append(row)
+    batch = sync_ratio(pd.concat(rows, ignore_index=True))
+    return ml_model["model"].predict_proba(batch)[:, 1]
 
 
 def scenario_result(name, probability, current_probability):
@@ -144,17 +154,6 @@ def risk_analysis(data: LoanApplication):
         },
     }
 
-    counterfactual_results = []
-
-    for scenario_name, changes in counterfactual_scenarios.items():
-        scenario = applicant.copy()
-        for feature, value in changes.items():
-            scenario[feature] = value
-
-        counterfactual_results.append(
-            scenario_result(scenario_name, probability_of(scenario), current_probability)
-        )
-
     # -----------------------------------------------------
     # FINANCIAL STRESS TESTING (scenario definitions unchanged)
     # -----------------------------------------------------
@@ -166,28 +165,30 @@ def risk_analysis(data: LoanApplication):
         "Loan Amount +10%": {"loan_amnt": applicant["loan_amnt"].iloc[0] * 1.10},
     }
 
-    stress_results = []
+    # -----------------------------------------------------
+    # COMBINED STRESS + SCORING (one batch for everything)
+    # -----------------------------------------------------
 
-    for scenario_name, changes in stress_scenarios.items():
-        stressed = applicant.copy()
-        for feature, value in changes.items():
-            stressed[feature] = value
+    combined_changes = {
+        "person_income": applicant["person_income"].iloc[0] * 0.80,
+        "loan_int_rate": applicant["loan_int_rate"].iloc[0] + 2,
+        "loan_amnt": applicant["loan_amnt"].iloc[0] * 1.10,
+    }
 
-        stress_results.append(
-            scenario_result(scenario_name, probability_of(stressed), current_probability)
+    probabilities = score_scenarios(
+        applicant,
+        [*counterfactual_scenarios.values(), *stress_scenarios.values(), combined_changes],
+    )
+    results = [
+        scenario_result(name, probability, current_probability)
+        for name, probability in zip(
+            [*counterfactual_scenarios, *stress_scenarios, "Combined Stress"], probabilities
         )
-
-    # -----------------------------------------------------
-    # COMBINED STRESS
-    # -----------------------------------------------------
-
-    combined_stress = applicant.copy()
-    combined_stress["person_income"] = combined_stress["person_income"] * 0.80
-    combined_stress["loan_int_rate"] = combined_stress["loan_int_rate"] + 2
-    combined_stress["loan_amnt"] = combined_stress["loan_amnt"] * 1.10
-
-    combined_probability = probability_of(combined_stress)
-    combined = scenario_result("Combined Stress", combined_probability, current_probability)
+    ]
+    n = len(counterfactual_scenarios)
+    counterfactual_results = results[:n]
+    stress_results = results[n:-1]
+    combined = results[-1]
 
     # -----------------------------------------------------
     # IMPORTANT SCENARIOS
@@ -235,6 +236,10 @@ def risk_analysis(data: LoanApplication):
 # FRONTEND (served at /app/) — mount AFTER all API routes
 # =========================================================
 
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
-if FRONTEND_DIR.is_dir():
-    app.mount("/app", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+FRONTEND_DIR = BASE_DIR
+
+app.mount(
+    "/app",
+    StaticFiles(directory=FRONTEND_DIR, html=True),
+    name="frontend"
+)
